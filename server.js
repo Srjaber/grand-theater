@@ -5,19 +5,65 @@ const rateLimit = require("express-rate-limit");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { Pool } = require("pg");
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = path.join(__dirname, "data");
+const DATA_DIR = process.env.TICKET_DATA_DIR || path.join(__dirname, "data");
 const DB_FILE = path.join(DATA_DIR, "tickets.json");
-fs.mkdirSync(DATA_DIR, { recursive: true });
-if (!fs.existsSync(DB_FILE)) fs.writeFileSync(DB_FILE, "[]");
+const pool = process.env.DATABASE_URL
+  ? new Pool({ connectionString: process.env.DATABASE_URL })
+  : null;
+if (!pool) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(DB_FILE)) fs.writeFileSync(DB_FILE, "[]");
+}
 
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: "30kb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
 const ticketLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false });
+async function initializeStorage() {
+  if (!pool) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS support_tickets (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      category TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      message TEXT NOT NULL,
+      status TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL,
+      replies JSONB NOT NULL DEFAULT '[]'::jsonb
+    )
+  `);
+  if (!fs.existsSync(DB_FILE)) return;
+  const legacyTickets = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+  if (!Array.isArray(legacyTickets)) throw new Error("Legacy ticket store must contain a JSON array.");
+  if (!legacyTickets.length) return;
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    for (const ticket of legacyTickets) {
+      await client.query(`
+        INSERT INTO support_tickets
+          (id, name, email, category, subject, message, status, created_at, replies)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+        ON CONFLICT (id) DO NOTHING
+      `, [ticket.id, ticket.name, ticket.email, ticket.category, ticket.subject,
+        ticket.message, ticket.status, ticket.createdAt, JSON.stringify(ticket.replies || [])]);
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
 function readTickets() {
   try { return JSON.parse(fs.readFileSync(DB_FILE, "utf8")); }
   catch { return []; }
@@ -26,6 +72,69 @@ function writeTickets(items) {
   const tmp = DB_FILE + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(items, null, 2));
   fs.renameSync(tmp, DB_FILE);
+}
+async function listTickets() {
+  if (!pool) return readTickets();
+  const { rows } = await pool.query(`
+    SELECT id, name, email, category, subject, message, status, created_at, replies
+    FROM support_tickets
+    ORDER BY created_at DESC
+  `);
+  return rows.map(row => ({
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    category: row.category,
+    subject: row.subject,
+    message: row.message,
+    status: row.status,
+    createdAt: new Date(row.created_at).toISOString(),
+    replies: row.replies || []
+  }));
+}
+async function createTicket(ticket) {
+  if (pool) {
+    await pool.query(`
+      INSERT INTO support_tickets
+        (id, name, email, category, subject, message, status, created_at, replies)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+    `, [ticket.id, ticket.name, ticket.email, ticket.category, ticket.subject,
+      ticket.message, ticket.status, ticket.createdAt, JSON.stringify(ticket.replies)]);
+    return;
+  }
+  const tickets = readTickets();
+  tickets.unshift(ticket);
+  writeTickets(tickets);
+}
+async function updateTicketStatus(id, status) {
+  if (pool) {
+    const result = await pool.query(
+      "UPDATE support_tickets SET status = $2 WHERE id = $1 RETURNING id",
+      [id, status]
+    );
+    return result.rowCount > 0;
+  }
+  const tickets = readTickets();
+  const ticket = tickets.find(item => item.id === id);
+  if (!ticket) return false;
+  ticket.status = status;
+  writeTickets(tickets);
+  return true;
+}
+async function addTicketReply(id, reply) {
+  if (pool) {
+    const result = await pool.query(
+      "UPDATE support_tickets SET replies = replies || $2::jsonb WHERE id = $1 RETURNING id",
+      [id, JSON.stringify([reply])]
+    );
+    return result.rowCount > 0;
+  }
+  const tickets = readTickets();
+  const ticket = tickets.find(item => item.id === id);
+  if (!ticket) return false;
+  ticket.replies.push(reply);
+  writeTickets(tickets);
+  return true;
 }
 function clean(v, max = 2000) {
   return String(v ?? "").replace(/[<>]/g, "").trim().slice(0, max);
@@ -81,14 +190,17 @@ app.post("/api/tickets", ticketLimiter, async (req, res) => {
       !subject || message.length < 10 || !["Technical issue", "Account help", "Bug report", "General question"].includes(category)) {
     return res.status(400).json({ error: "Please complete all fields with a valid email and a message of at least 10 characters." });
   }
-  const tickets = readTickets();
   const ticket = {
     id: "GT-" + crypto.randomBytes(3).toString("hex").toUpperCase(),
     name, email, category, subject, message,
     status: "Open", createdAt: new Date().toISOString(), replies: []
   };
-  tickets.unshift(ticket);
-  writeTickets(tickets);
+  try {
+    await createTicket(ticket);
+  } catch (e) {
+    console.error("Ticket storage error:", e.message);
+    return res.status(500).json({ error: "Could not save your ticket. Please try again later." });
+  }
   await notifyDiscord(ticket);
   res.status(201).json({ ok: true, id: ticket.id, message: "Your ticket has been received." });
 });
@@ -103,32 +215,42 @@ app.post("/api/admin/login", (req, res) => {
   res.json({ ok: true });
 });
 
-app.get("/api/admin/tickets", adminAuth, (req, res) => {
-  const tickets = readTickets().map(({ id, name, email, category, subject, message, status, createdAt, replies }) =>
-    ({ id, name, email, category, subject, message, status, createdAt, replies }));
-  res.json({ tickets });
+app.get("/api/admin/tickets", adminAuth, async (req, res) => {
+  try {
+    const tickets = await listTickets();
+    res.json({ tickets });
+  } catch (e) {
+    console.error("Ticket listing error:", e.message);
+    res.status(500).json({ error: "Could not load tickets." });
+  }
 });
 
-app.patch("/api/admin/tickets/:id", adminAuth, (req, res) => {
-  const tickets = readTickets();
-  const ticket = tickets.find(t => t.id === req.params.id);
-  if (!ticket) return res.status(404).json({ error: "Ticket not found." });
+app.patch("/api/admin/tickets/:id", adminAuth, async (req, res) => {
   const status = clean(req.body.status, 20);
   if (!["Open", "In progress", "Closed"].includes(status)) return res.status(400).json({ error: "Invalid status." });
-  ticket.status = status;
-  writeTickets(tickets);
-  res.json({ ok: true });
+  try {
+    if (!await updateTicketStatus(req.params.id, status)) return res.status(404).json({ error: "Ticket not found." });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error("Ticket status update error:", e.message);
+    res.status(500).json({ error: "Could not update ticket status." });
+  }
 });
 
 app.post("/api/admin/tickets/:id/replies", adminAuth, async (req, res) => {
   const text = clean(req.body.message, 2000);
   if (text.length < 2) return res.status(400).json({ error: "Reply is too short." });
-  const tickets = readTickets();
-  const ticket = tickets.find(t => t.id === req.params.id);
-  if (!ticket) return res.status(404).json({ error: "Ticket not found." });
   const reply = { message: text, createdAt: new Date().toISOString(), author: "GRAND THEATER Support" };
-  ticket.replies.push(reply);
-  writeTickets(tickets);
+  let ticket;
+  try {
+    const tickets = await listTickets();
+    ticket = tickets.find(item => item.id === req.params.id);
+    if (!ticket) return res.status(404).json({ error: "Ticket not found." });
+    if (!await addTicketReply(ticket.id, reply)) return res.status(404).json({ error: "Ticket not found." });
+  } catch (e) {
+    console.error("Ticket reply storage error:", e.message);
+    return res.status(500).json({ error: "Could not save reply." });
+  }
   const webhook = process.env.DISCORD_WEBHOOK_URL;
   if (webhook) {
     try {
@@ -145,4 +267,24 @@ app.post("/api/admin/tickets/:id/replies", adminAuth, async (req, res) => {
 });
 
 app.get("*", (req, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
-app.listen(PORT, () => console.log(`GRAND THEATER running on http://localhost:${PORT}`));
+async function startServer(port = PORT) {
+  if (pool) {
+    pool.on("error", error => console.error("Unexpected PostgreSQL error:", error.message));
+  }
+  await initializeStorage();
+  const server = app.listen(port, () => {
+    const address = server.address();
+    const listeningPort = address && typeof address === "object" ? address.port : port;
+    console.log(`GRAND THEATER running on http://localhost:${listeningPort}`);
+  });
+  return server;
+}
+
+if (require.main === module) {
+  startServer().catch(error => {
+    console.error("Failed to start GRAND THEATER:", error.message);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { app, startServer };
